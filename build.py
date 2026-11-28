@@ -35,6 +35,92 @@ os.chdir(KERNEL_DIR)
 
 
 # ============================================================
+# KPM 使用方式（编译前询问）
+# ============================================================
+def choose_kpm_mode():
+    """返回 builtin 或 module；KPM_MODE 环境变量可跳过交互。"""
+    env_mode = os.environ.get("KPM_MODE", "").strip().lower()
+    aliases = {
+        "1": "builtin", "builtin": "builtin", "内置": "builtin", "内建": "builtin", "in-tree": "builtin",
+        "2": "module", "module": "module", "ko": "module", "模块": "module", "内核模块": "module",
+    }
+    if env_mode:
+        if env_mode not in aliases:
+            print(f"::error::KPM_MODE 无效: {env_mode}（可选 builtin/module）")
+            sys.exit(1)
+        return aliases[env_mode]
+
+    if not sys.stdin.isatty():
+        print("::error::非交互运行且未设置 KPM_MODE（可选 builtin/module）")
+        sys.exit(1)
+
+    print("")
+    print("KPM 使用方式：")
+    print("  1) 内建   CONFIG_KPM_LKM=y，KPM 编入 Image（不需要 kpm.ko）")
+    print("  2) 内核模块 CONFIG_KPM_LKM=n，额外生成 kpm.ko（需要 Image 支持 modules）")
+    while True:
+        try:
+            choice = input("请选择 [1/2]（默认 1）: ").strip()
+        except EOFError:
+            choice = ""
+        if choice == "":
+            return "builtin"
+        if choice in aliases:
+            return aliases[choice]
+        print("请输入 1 或 2。")
+
+
+KPM_MODE = choose_kpm_mode()
+print(f"==> KPM 模式: {KPM_MODE}")
+
+
+# ============================================================
+# SUSFS 使用方式（编译前询问）
+# ============================================================
+def choose_susfs_mode():
+    """返回 True/False；SUSFS_MODE 环境变量可跳过交互。
+    True  = 启用 SUSFS（CONFIG_KSU_SUSFS + CONFIG_KSU_SUSFS_INLINE_HOOK）
+    False = 不启用 SUSFS
+    """
+    env_mode = os.environ.get("SUSFS_MODE", "").strip().lower()
+    aliases = {
+        "1": True, "yes": True, "y": True, "true": True, "on": True,
+        "启用": True, "开启": True, "是": True,
+        "0": False, "no": False, "n": False, "false": False, "off": False,
+        "不启用": False, "关闭": False, "否": False,
+    }
+    if env_mode:
+        if env_mode not in aliases:
+            print(f"::error::SUSFS_MODE 无效: {env_mode}（可选 1/0、yes/no）")
+            sys.exit(1)
+        return aliases[env_mode]
+
+    if not sys.stdin.isatty():
+        print("::error::非交互运行且未设置 SUSFS_MODE（可选 1/0、yes/no）")
+        sys.exit(1)
+
+    print("")
+    print("是否启用 SUSFS：")
+    print("  1) 启用   CONFIG_KSU_SUSFS=y + CONFIG_KSU_SUSFS_INLINE_HOOK=y")
+    print("            （同时不添加 CONFIG_KSU_TAMPER_SYSCALL_TABLE=y）")
+    print("  0) 不启用（保持原有 CONFIG_KSU_TAMPER_SYSCALL_TABLE=y）")
+    while True:
+        try:
+            choice = input("请选择 [1/0]（默认 1）: ").strip()
+        except EOFError:
+            choice = ""
+        if choice == "":
+            return True
+        if choice in ("1", "0"):
+            return choice == "1"
+        print("请输入 1 或 0。")
+
+
+SUSFS_MODE = choose_susfs_mode()
+print(f"==> SUSFS: {'启用' if SUSFS_MODE else '不启用'}")
+
+
+# ============================================================
 # 优化：根据 CPU/内存自适应并行度，避免 -j32 导致 swap/OOM
 # ============================================================
 def get_jobs():
@@ -224,6 +310,42 @@ def patch_kpm_source(kpm_root):
 
 
 # ============================================================
+# 构建外部 kpm.ko
+# ============================================================
+def build_external_kpm_ko(kpm_src_dir, out_dir, cc_value):
+    """在独立的源码副本中构建 kpm.ko，避免污染 Codeberg 缓存。"""
+    ko_src = os.path.join(out_dir, "kpm-ko-src")
+    if os.path.exists(ko_src):
+        shutil.rmtree(ko_src)
+    shutil.copytree(
+        kpm_src_dir, ko_src,
+        ignore=shutil.ignore_patterns(
+            "out", "*.o", "*.ko", "*.cmd", "modules.order", "Module.symvers", ".git"
+        ),
+    )
+    ko_log = os.path.join(out_dir, "kpm-ko-build.log")
+    print(f"==> 构建 kpm.ko（日志: {ko_log}）")
+    args = [
+        "make", f"-j{JOBS}", f"O={out_dir}", "ARCH=arm64", f"CC={cc_value}",
+        "CLANG_TRIPLE=aarch64-linux-gnu-",
+        "CROSS_COMPILE=aarch64-linux-android-",
+        "CROSS_COMPILE_ARM32=arm-linux-androideabi-",
+        "CROSS_COMPILE_COMPAT=arm-linux-androideabi-",
+        "LD=ld.lld",
+        f"M={ko_src}", "modules",
+    ]
+    run_cmd(args, log_file=ko_log, env=env)
+    built = os.path.join(ko_src, "kpm.ko")
+    if not os.path.exists(built):
+        print(f"::error::kpm.ko 未生成: {built}")
+        sys.exit(1)
+    dst = os.path.join(out_dir, "kpm.ko")
+    shutil.copy2(built, dst)
+    print(f"==> kpm.ko: {dst}")
+    return dst
+
+
+# ============================================================
 # 1. 环境变量
 # ============================================================
 print("==> 配置环境变量...")
@@ -319,11 +441,15 @@ if not os.path.isdir(KPM_SRC_DIR):
     sys.exit(1)
 if os.path.exists(KPM_IN_TREE_DIR):
     shutil.rmtree(KPM_IN_TREE_DIR)
-run_cmd(
-    ["sh", os.path.join(KPM_SRC_DIR, "scripts/install-into-tree.sh"), KERNEL_DIR],
-    env=env,
-)
-print(f"==> kpm-lkm 已安装到 {KPM_IN_TREE_DIR}")
+if KPM_MODE == "builtin":
+    run_cmd(
+        ["sh", os.path.join(KPM_SRC_DIR, "scripts/install-into-tree.sh"), KERNEL_DIR],
+        env=env,
+    )
+    print(f"==> kpm-lkm 已安装到 {KPM_IN_TREE_DIR}")
+else:
+    print("==> 内核模块模式：跳过 drivers/kpm 内建安装")
+    print("    稍后用同一份 Codeberg kpm-lkm 构建 kpm.ko")
 
 
 # ============================================================
@@ -369,9 +495,27 @@ with open(DEFCONFIG_PATH, "r") as f:
 if not defconfig.endswith("\n"):
     defconfig += "\n"
 
-for key in ["CONFIG_KSU", "CONFIG_KPM", "CONFIG_KSU_TAMPER_SYSCALL_TABLE"]:
+# 需要清理的配置项（SUSFS 相关也一并清理，避免残留）
+clean_keys = [
+    "CONFIG_KSU", "CONFIG_KPM", "CONFIG_KPM_LKM",
+    "CONFIG_KSU_TAMPER_SYSCALL_TABLE",
+    "CONFIG_KSU_SUSFS", "CONFIG_KSU_SUSFS_INLINE_HOOK",
+]
+for key in clean_keys:
     defconfig = re.sub(rf"^{key}[= ].*$", "", defconfig, flags=re.MULTILINE)
-defconfig += "CONFIG_KSU=y\nCONFIG_KPM=y\nCONFIG_KPM_LKM=y\nCONFIG_KSU_TAMPER_SYSCALL_TABLE=y\n"
+
+defconfig += "CONFIG_KSU=y\nCONFIG_KPM=y\n"
+
+if SUSFS_MODE:
+    # 启用 SUSFS 时不加 CONFIG_KSU_TAMPER_SYSCALL_TABLE=y
+    defconfig += "CONFIG_KSU_SUSFS=y\nCONFIG_KSU_SUSFS_INLINE_HOOK=y\n"
+else:
+    defconfig += "CONFIG_KSU_TAMPER_SYSCALL_TABLE=y\n"
+
+if KPM_MODE == "builtin":
+    defconfig += "CONFIG_KPM_LKM=y\n"
+else:
+    defconfig += "# CONFIG_KPM_LKM is not set\n"
 
 if "Droidspaces support (non-GKI)" not in defconfig:
     defconfig += """
@@ -530,8 +674,17 @@ if os.path.getsize(DTB_PATH) == 0:
     print("::error::dtb 为空")
     sys.exit(1)
 
+KO_PATH = None
+if KPM_MODE == "module":
+    KO_PATH = build_external_kpm_ko(KPM_SRC_DIR, OUT_DIR, CC_VALUE)
+
 print("============================================================")
 print("🎉 构建完成！")
 print(f"  Image: {IMAGE_PATH}")
 print(f"  dtb:   {DTB_PATH}")
+if KO_PATH:
+    print(f"  kpm.ko: {KO_PATH}")
+else:
+    print("  KPM:   已内建进 Image（CONFIG_KPM_LKM=y）")
+print(f"  SUSFS: {'已启用（CONFIG_KSU_SUSFS=y, INLINE_HOOK=y）' if SUSFS_MODE else '未启用'}")
 print("============================================================")
