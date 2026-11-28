@@ -14,6 +14,17 @@ TOOLCHAIN_DIR = os.environ.get("TOOLCHAIN_DIR", os.path.expanduser("~/toolchains
 OUT_DIR = os.environ.get("OUT_DIR", os.path.join(KERNEL_DIR, "out"))
 DEFCONFIG_NAME = "chopin_defconfig"
 
+# KPM runtime source: clone the Codeberg repository, never use a local checkout.
+KPM_REPO_URL = os.environ.get(
+    "KPM_REPO_URL",
+    "https://codeberg.org/ShirkNeko/SukiSU_KernelPatch_patch.git",
+)
+KPM_REPO_DIR = os.environ.get(
+    "KPM_REPO_DIR",
+    os.path.expanduser("~/kernel/tool/SukiSU_KernelPatch_patch"),
+)
+KPM_IN_TREE_DIR = "drivers/kpm"
+
 # 优化：默认增量构建（保留 out，仅让 make 自行判断），FULL_CLEAN=1 可强制全量
 INCREMENTAL = os.environ.get("FULL_CLEAN", "0") != "1"
 
@@ -105,6 +116,114 @@ def sync_repo(path, url, branch=None, sparse_paths=None):
 
 
 # ============================================================
+# KPM: 4.14 compatibility patch for SukiSU's extension/kpm bridge
+# ============================================================
+def patch_ksu_kpm():
+    """Allow the SukiSU KPM bridge to compile on 4.14.
+
+    Newer SukiSU branches already gate KPM at 3.10+, in which case this
+    is a no-op.  Older branches used a 5.10+ gate; open it to 4.14 and
+    add the legacy sys_truncate lookup used by 3.10-4.16 kernels.
+    """
+    compat = "KernelSU/kernel/kernel_compat.h"
+    with open(compat, "r") as f:
+        text = f.read()
+    if "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#define KSU_CAN_USE_KPM" in text:
+        text = text.replace(
+            "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#define KSU_CAN_USE_KPM",
+            "#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)\n#define KSU_CAN_USE_KPM",
+            1,
+        )
+        with open(compat, "w") as f:
+            f.write(text)
+        print("==> KSU KPM gate opened to 4.14")
+    elif "#define KSU_CAN_USE_KPM" not in text:
+        print(f"::error::KPM patch anchor missing in {compat}: KSU_CAN_USE_KPM gate")
+        sys.exit(1)
+
+    prelude = "KernelSU/kernel/include/prelude.h"
+    with open(prelude, "r") as f:
+        text = f.read()
+    if "../fs/mount.h" not in text:
+        old = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/elf.h>"
+        new = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)\n#include <linux/elf.h>"
+        if old not in text:
+            print(f"::error::KPM patch anchor missing in {prelude}: KPM include gate")
+            sys.exit(1)
+        with open(prelude, "w") as f:
+            f.write(text.replace(old, new, 1))
+        print("==> KSU KPM prelude gate opened to 4.14")
+
+    kpm_c = "KernelSU/kernel/extension/kpm/kpm.c"
+    with open(kpm_c, "r") as f:
+        text = f.read()
+    if 'find_kernel_symbol_exact("SyS_truncate")' not in text:
+        anchor = '        if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi");\n'
+        fallback = anchor + '        if (!fn) fn = (handler_t)find_kernel_symbol_exact("sys_truncate");\n        if (!fn) fn = (handler_t)find_kernel_symbol_exact("SyS_truncate");\n'
+        if anchor not in text:
+            print(f"::error::KPM patch anchor missing in {kpm_c}: truncate fallback")
+            sys.exit(1)
+        with open(kpm_c, "w") as f:
+            f.write(text.replace(anchor, fallback, 1))
+        print("==> KSU truncate fallback added")
+
+
+# ============================================================
+# KPM source compatibility fixes for the checked-out Codeberg tree
+# ============================================================
+def patch_kpm_source(kpm_root):
+    """Patch the fetched kpm-lkm copy for 4.14/clang-12 at build time.
+
+    The Codeberg main branch still carries the 3.10-only executable-vmalloc
+    expression and the textual BTI mnemonic.  Patching the cached checkout
+    keeps the build reproducible from the remote repository.
+    """
+    import pathlib
+
+    mem = pathlib.Path(kpm_root) / "kpm-lkm" / "kpm_mem.c"
+    with open(mem, "r") as f:
+        text = f.read()
+    if "#ifdef CONFIG_MODULES" not in text:
+        old = "	return __vmalloc(size, GFP_KERNEL, PAGE_KERNEL_EXEC);"
+        new = """#ifdef CONFIG_MODULES
+	/* 4.14 __vmalloc() takes two arguments. */
+	return __vmalloc(size, GFP_KERNEL);
+#else
+	return __vmalloc(size, GFP_KERNEL, PAGE_KERNEL_EXEC);
+#endif"""
+        if old not in text:
+            print(f"::error::KPM source patch anchor missing in {mem}")
+            sys.exit(1)
+        with open(mem, "w") as f:
+            f.write(text.replace(old, new, 1))
+        print("==> kpm_mem.c: 4.14 vmalloc fallback patched")
+
+    hook = pathlib.Path(kpm_root) / "kpm-lkm" / "kpm_hook.c"
+    with open(hook, "r") as f:
+        text = f.read()
+    if '"\tbti c\\n"' in text:
+        text = text.replace('"\tbti c\\n"', '"\t.inst 0xd503245f\\n"')
+        with open(hook, "w") as f:
+            f.write(text)
+        print("==> kpm_hook.c: BTI mnemonic encoded for old assemblers")
+
+    supercall = pathlib.Path(kpm_root) / "kpm-lkm" / "kpm_supercall.c"
+    with open(supercall, "r") as f:
+        text = f.read()
+    if "#ifdef MODULE" not in text:
+        old = "		return KPM_SC_HOST_MODULE;"
+        new = """#ifdef MODULE
+		return KPM_SC_HOST_MODULE;
+#else
+		return KPM_SC_HOST_BOOT_IMAGE;
+#endif"""
+        if old in text:
+            with open(supercall, "w") as f:
+                f.write(text.replace(old, new, 1))
+            print("==> kpm_supercall.c: built-in host identity patched")
+
+
+# ============================================================
 # 1. 环境变量
 # ============================================================
 print("==> 配置环境变量...")
@@ -170,6 +289,7 @@ if os.path.lexists("drivers/kernelsu"):
         shutil.rmtree("drivers/kernelsu")
 
 sync_repo("KernelSU", "https://codeberg.org/shirkneko/SukiSU.git", branch="builtin")
+patch_ksu_kpm()
 os.symlink(os.path.abspath("KernelSU/kernel"), os.path.abspath("drivers/kernelsu"))
 
 with open("drivers/Kconfig", "r") as f:
@@ -185,6 +305,25 @@ if "drivers/kernelsu/" not in makefile:
     makefile += "\nobj-$(CONFIG_KSU) += kernelsu/\n"
     with open("drivers/Makefile", "w") as f:
         f.write(makefile)
+
+
+# ============================================================
+# 3b. 集成 kpm-lkm（4.14 内置 KPM 宿主）
+# ============================================================
+print("==> 从 Codeberg 同步 KPM 源码...")
+sync_repo(KPM_REPO_DIR, KPM_REPO_URL, branch="main", sparse_paths=["kpm-lkm"])
+patch_kpm_source(KPM_REPO_DIR)
+KPM_SRC_DIR = os.path.join(KPM_REPO_DIR, "kpm-lkm")
+if not os.path.isdir(KPM_SRC_DIR):
+    print(f"::error::找不到 KPM 源码目录: {KPM_SRC_DIR}")
+    sys.exit(1)
+if os.path.exists(KPM_IN_TREE_DIR):
+    shutil.rmtree(KPM_IN_TREE_DIR)
+run_cmd(
+    ["sh", os.path.join(KPM_SRC_DIR, "scripts/install-into-tree.sh"), KERNEL_DIR],
+    env=env,
+)
+print(f"==> kpm-lkm 已安装到 {KPM_IN_TREE_DIR}")
 
 
 # ============================================================
@@ -232,7 +371,7 @@ if not defconfig.endswith("\n"):
 
 for key in ["CONFIG_KSU", "CONFIG_KPM", "CONFIG_KSU_TAMPER_SYSCALL_TABLE"]:
     defconfig = re.sub(rf"^{key}[= ].*$", "", defconfig, flags=re.MULTILINE)
-defconfig += "CONFIG_KSU=y\nCONFIG_KPM=y\nCONFIG_KSU_TAMPER_SYSCALL_TABLE=y\n"
+defconfig += "CONFIG_KSU=y\nCONFIG_KPM=y\nCONFIG_KPM_LKM=y\nCONFIG_KSU_TAMPER_SYSCALL_TABLE=y\n"
 
 if "Droidspaces support (non-GKI)" not in defconfig:
     defconfig += """
