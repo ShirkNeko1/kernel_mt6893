@@ -1716,7 +1716,7 @@ static int exec_binprm(struct linux_binprm *bprm)
 	return ret;
 }
 
-#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)
+#if defined(CONFIG_KSU_SUSFS)
 extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,
 				   void *argv, void *envp, int *flags,
 				   int *retval);
@@ -1854,7 +1854,7 @@ static int __do_execve_file(int fd, struct filename *filename,
 	if (retval < 0)
 		goto out;
 
-#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)
+#if defined(CONFIG_KSU_SUSFS)
 	if (filename)
 		ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags,
 				       &retval);
@@ -1892,7 +1892,7 @@ out_files:
 	if (displaced)
 		reset_files_struct(displaced);
 out_ret:
-#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)
+#if defined(CONFIG_KSU_SUSFS)
 	if (filename)
 		ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags,
 				       &retval);
@@ -1902,7 +1902,7 @@ out_ret:
 	return retval;
 }
 
-#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)
+#if defined(CONFIG_KSU_SUSFS)
 __attribute__((hot))
 extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
 				void *argv, void *envp, int *flags);
@@ -1920,7 +1920,7 @@ static int do_execveat_common(int fd, struct filename *filename,
 			      struct user_arg_ptr envp,
 			      int flags)
 {
-#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)
+#if defined(CONFIG_KSU_SUSFS)
 	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
 #endif
 #ifdef CONFIG_KSU_SUSFS
