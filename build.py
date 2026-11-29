@@ -400,6 +400,43 @@ else:
 
 
 # ============================================================
+# SUSFS: preinit 不依赖 jump label
+# ============================================================
+def patch_ksu_preinit_gate():
+    """让 CONFIG_KSU_SUSFS 在未开启 CONFIG_JUMP_LABEL 时也能编译 preinit。
+
+    kernel/preinit/preinit.h 把整个 preinit 单元锁在 KSU_CAN_USE_JUMP_LABEL
+    后面，但只有非 SUSFS 变体真正用到 static key；SUSFS 变体是在 fs/exec.c
+    里改写 struct filename，因此必须保留
+    ksu_setup_preinit_file()/ksu_preinit_handle_post_execveat()。
+    """
+    header = "KernelSU/kernel/preinit/preinit.h"
+    marker = "!defined(CONFIG_KSU_SUSFS) && !defined(KSU_CAN_USE_JUMP_LABEL)"
+
+    with open(header, "r") as f:
+        text = f.read()
+
+    if marker in text:
+        print("==> preinit.h: SUSFS preinit gate already patched")
+        return
+
+    patched, n = re.subn(
+        r"#if !defined\(CONFIG_ARM64\) \|\| !defined\(KSU_CAN_USE_JUMP_LABEL\) \|\|",
+        "#if !defined(CONFIG_ARM64) || \\\n"
+        "\t(!defined(CONFIG_KSU_SUSFS) && !defined(KSU_CAN_USE_JUMP_LABEL)) ||",
+        text,
+        count=1,
+    )
+    if not n:
+        print("::error::preinit.h 未找到 KSU_NO_PREINIT 条件锚点")
+        sys.exit(1)
+
+    with open(header, "w") as f:
+        f.write(patched)
+    print("==> preinit.h: SUSFS preinit gate patched")
+
+
+# ============================================================
 # 3. 集成 SukiSU-Ultra
 # ============================================================
 print("==> 集成 SukiSU-Ultra...")
@@ -412,6 +449,7 @@ if os.path.lexists("drivers/kernelsu"):
 
 sync_repo("KernelSU", "https://codeberg.org/shirkneko/SukiSU.git", branch="builtin")
 patch_ksu_kpm()
+patch_ksu_preinit_gate()
 os.symlink(os.path.abspath("KernelSU/kernel"), os.path.abspath("drivers/kernelsu"))
 
 with open("drivers/Kconfig", "r") as f:
